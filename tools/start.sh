@@ -35,7 +35,9 @@ Usage: tools/start.sh [--preset NAME|auto] [options] [-- <extra tensorfold-nativ
 
 Starts the OpenAI-compatible TensorFold server for one preset (configs/presets/). Default serving
 keeps thinking ON, prefix caching ON, passes --kv-cache fp8 explicitly (unless --kv-cache is supplied
-after --), omits --context on auto-headroom presets so TensorFold auto-sizes up to 262,144 against
+after --), passes --max-tokens 262144 explicitly (capped at the preset --context when the preset pins
+a smaller one; an explicit --max-tokens after -- or in the preset's serve_args wins),
+omits --context on auto-headroom presets so TensorFold auto-sizes up to 262,144 against
 remaining VRAM after TENSORFOLD_MEMORY_RESERVE_GIB, and sets TF_DFLASH2_SUFFIX=1 on DFlash2 presets
 (exact KL=0.0 hybrid suffix drafter; ON by default in both serving and --bench; set
 TF_DFLASH2_SUFFIX=0 to disable for isolated ablations). On hosts with < 48 GiB total RAM, TF_FLASHNEXT_PLE_HOLD=mapped is set
@@ -63,8 +65,9 @@ Options:
                          default: ./engine/TensorFold/out/native/bin/tensorfold-native from scripts/install.sh)
   --weights-dir PATH     Folder holding one sub-folder per pack (env FITQ_WEIGHTS_DIR; default: ./weights)
   --model DIR            Target pack folder (env FITQ_MODEL; default: <weights-dir>/<preset pack>).
-                         If the folder has another name, --name <pack name> is added so the served
-                         model id is still the pack name (for example Qwen4-35B-A3B-FITQ-6.00bpw)
+                         If the folder has another name, --name <serve_name> is added so the served
+                         model id is still the preset's serve_name (or the pack name when the preset
+                         sets none; for example Qwen4-35B-A3B-FITQ-6.00bpw)
   --drafter DIR          FITQ-6 drafter folder (env FITQ_DRAFTER; default: <weights-dir>/<drafter pack>)
   --host ADDR            Bind address (default: 127.0.0.1)
   --port PORT            Bind port (default: 8000)
@@ -316,12 +319,16 @@ fi
 
 HAS_CONTEXT=0
 HAS_KV_CACHE=0
+HAS_MAX_TOKENS=0
+HAS_NAME=0
 HAS_NO_THINKING=0
 HAS_PROMPT_CACHE=0
 for arg in ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}; do
   case "$arg" in
     --context|--context=*) HAS_CONTEXT=1 ;;
     --kv-cache|--kv-cache=*) HAS_KV_CACHE=1 ;;
+    --max-tokens|--max-tokens=*) HAS_MAX_TOKENS=1 ;;
+    --name|--name=*) HAS_NAME=1 ;;
     --no-thinking) HAS_NO_THINKING=1 ;;
     --prompt-cache-gib|--prompt-cache-gib=*) HAS_PROMPT_CACHE=1 ;;
   esac
@@ -339,16 +346,29 @@ CMD+=(--parallel "$PRESET_PARALLEL")
 if (( ! HAS_KV_CACHE )); then
   CMD+=(--kv-cache fp8)
 fi
+if (( ! HAS_MAX_TOKENS )) && [[ " ${PRESET_ARGS:-} " != *" --max-tokens"* ]]; then
+  DEFAULT_MAX_TOKENS=262144
+  if [[ "${PRESET_CONTEXT:-}" =~ ^[0-9]+$ ]] && (( PRESET_CONTEXT < 262144 )); then
+    DEFAULT_MAX_TOKENS="$PRESET_CONTEXT"
+  fi
+  CMD+=(--max-tokens "$DEFAULT_MAX_TOKENS")
+fi
 for arg in ${PRESET_ARGS:-}; do
   CMD+=("$arg")
 done
 CMD+=(--host "$HOST" --port "$PORT")
 # TensorFold serves a folder under its folder name. A --model folder with another name still serves as
-# the pack name, unless the extra flags set --name themselves.
+# the preset's serve_name (or the pack name when the preset sets none), unless the extra flags set
+# --name themselves.
+SERVE_NAME="${PRESET_SERVE_NAME:-$PACK_NAME}"
 NAME_NOTE=""
-if [[ "$(basename -- "$MODEL_DIR")" != "$PACK_NAME" && " ${EXTRA_ARGS[*]-} " != *" --name "* ]]; then
-  CMD+=(--name "$PACK_NAME")
-  NAME_NOTE="--name $PACK_NAME (the folder is named $(basename -- "$MODEL_DIR"))"
+if [[ "$(basename -- "$MODEL_DIR")" != "$SERVE_NAME" ]] && (( ! HAS_NAME )); then
+  CMD+=(--name "$SERVE_NAME")
+  if [[ "$SERVE_NAME" == "$PACK_NAME" ]]; then
+    NAME_NOTE="--name $SERVE_NAME (the folder is named $(basename -- "$MODEL_DIR"))"
+  else
+    NAME_NOTE="--name $SERVE_NAME (preset serve_name; the folder is named $(basename -- "$MODEL_DIR"))"
+  fi
 fi
 if (( BENCH )); then
   (( HAS_NO_THINKING )) || CMD+=(--no-thinking)
@@ -383,7 +403,7 @@ else
   say "Drafter:  ${DRAFTER_DIR:-off}"
 fi
 if [[ -n "$NAME_NOTE" ]]; then
-  say "Added so the model id is the pack name: $NAME_NOTE"
+  say "Added so the served model id is right: $NAME_NOTE"
 fi
 if (( BENCH )); then
   say "Benchmark mode (--bench): --no-thinking --prompt-cache-gib 0 (TF_DFLASH2_SUFFIX=1 stays ON on DFlash2 presets unless TF_DFLASH2_SUFFIX=0 is set)"

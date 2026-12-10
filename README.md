@@ -46,6 +46,15 @@ git clone https://github.com/aktor-lab/Qwen4-TensorFold-FITQ && cd Qwen4-TensorF
 
 Prefer doing each step yourself? See [Manual step-by-step build & launch](#quick-start) or the [full installer & flag reference](#install-and-start).
 
+**Option 3 — Native Windows 11 (PowerShell, CUDA 13.x + MSVC):**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1   # checks the machine (vswhere/MSVC, CUDA 13 nvcc, Zig 0.17.0), applies patches\windows\*.patch to the pinned engine, builds tensorfold-native.exe + tfgrammar.dll, downloads + SHA-256 verifies pack & drafter
+.\tools\start.ps1          # optional: .\tools\verify.ps1 from a second shell
+```
+
+Same presets, pins and exit codes as the bash scripts; see [`WINDOWS.md`](WINDOWS.md) for the port notes and the Windows-vs-Linux performance differences (WDDM submission latency, soft VRAM accounting, Defender/long-path caveats) that a straight port would have missed.
+
 **Default serving baseline (out of the box):**
 
 - **Auto-headroom context sizing (up to `262,144` / 256K) & 16 GB Cold-Expert Offload:** `rtx-pro-6000` (`× 16` = **`4.19M`** KV), `rtx-pro-6000-quality` (`6.00 bpw × 14` = **`3.67M`** KV), `dgx-spark` (`× 16` = **`4.19M`** KV), `rtx-32gb` (`× 1`, `6.14 GiB` headroom on desktop 32 GB; headless 32 GB can pass `-- --parallel 2`), and `rtx-32gb-quality` (`5.00 bpw × 1`, auto-adapting from ~208K on desktop to 256K headless) omit `--context` so TensorFold's `cuda_auto_window.zig` auto-sizes up to `262,144` against remaining VRAM after `TENSORFOLD_MEMORY_RESERVE_GIB` (default `max(1 GiB, total/32)` discrete / `max(4 GiB, total/10)` unified GB10). On 16 GB Blackwell (`sm_120`), the new default **`rtx-16gb`** runs `3.00 bpw` + FITQ-6 DFlash2 at **`131,072 × 1` (128K)** with Phase 1 Cold-Expert Offload (`rtx-16gb-64k` for max-speed 64K, `rtx-16gb-256k` for full 256K; **requires >= 32 GB system RAM** + `TF_FLASHNEXT_PLE_HOLD=mapped`). On 16 GB system-RAM hosts, use **`--preset rtx-16gb-no-offload`** (`16,384 × 1`, `--no-drafts`, all-on-card).

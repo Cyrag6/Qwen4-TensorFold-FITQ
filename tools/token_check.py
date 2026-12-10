@@ -97,7 +97,7 @@ def first_diff(a, b):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--url", default="http://127.0.0.1:8000/v1", help="server base URL ending in /v1")
+    ap.add_argument("--url", default="http://127.0.0.1:8000/v1", help="server base URL ending in /v1 (tools/start.ps1 serves on port 8080; pass --url http://127.0.0.1:8080/v1 there)")
     ap.add_argument("--model", default="", help="served model name (default: first entry of /v1/models)")
     ap.add_argument("--max-tokens", type=int, default=128)
     ap.add_argument("--wait", type=float, default=900, help="seconds to wait for the server to come up")

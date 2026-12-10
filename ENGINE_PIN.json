@@ -28,6 +28,21 @@
       "xgrammar_tag": "v0.2.8",
       "xgrammar_commit": "97787376faee5ed8466cfad57c99855e4ce2f6aa",
       "build": "zig build grammar -Doptimize=safe -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=<120|121> -Dxgrammar=<xgrammar checkout> -p out"
+    },
+    "windows": {
+      "note": "Native Windows 11 build (scripts/install.ps1): same pinned commit with patches/windows/0001-tensorfold-windows-cuda13-msvc.patch applied; CUDA 13.x nvcc with MSVC (VsDevCmd environment) as host compiler; single-GPU only (TP mailbox /dev/shm region refuses on Windows). See WINDOWS.md.",
+      "build": "zig build native -Doptimize=safe -Dnvcc=<CUDA 13 nvcc.exe> -Dsm=120 -p out",
+      "grammar_build": "zig build grammar -Doptimize=safe -Dnvcc=<CUDA 13 nvcc.exe> -Dsm=120 -Dxgrammar=<xgrammar checkout> -p out",
+      "grammar_library": "tfgrammar.dll",
+      "patches": {
+        "patches/windows/0001-tensorfold-windows-cuda13-msvc.patch": "db6bc6edd6b122f49032fc179aeed387d8e813b3be37307cd49100f69fad7414"
+      },
+      "zig": {
+        "version": "0.17.0",
+        "url": "https://ziglang.org/download/0.17.0/zig-x86_64-windows-0.17.0.zip",
+        "sha256": "b5663f69581dcf391293fbf16c06cb80d81d806545ce618b4d0bab7f0eb8c428"
+      },
+      "toolchain": {"cuda": "13.x", "msvc": "Visual Studio 2022/2026 C++ tools (vswhere-located; cl.exe via VsDevCmd environment)"}
     }
   },
   "base_model": "Qwen/Qwen4-35B-A3B",

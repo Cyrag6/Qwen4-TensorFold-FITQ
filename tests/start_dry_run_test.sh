@@ -33,11 +33,25 @@ ALL_PRESETS=(
 )
 
 # 1. Default serving mode across all 10 presets (high-RAM mock, unset TF_DFLASH2_SUFFIX)
+# Expected default --max-tokens per preset: 262144 (engine window ceiling; the engine clamps
+# the server default to the room left in the actually-resolved window), capped at a smaller
+# pinned --context.
+expected_max_tokens() {
+  case "$1" in
+    dgx-spark-quality|rtx-16gb-no-offload) echo 16384 ;;
+    rtx-16gb-64k) echo 65536 ;;
+    rtx-16gb) echo 131072 ;;
+    *) echo 262144 ;;
+  esac
+}
 for preset in "${ALL_PRESETS[@]}"; do
   out="$TMP/$preset.out"
   err="$TMP/$preset.err"
+  want_max_tokens="$(expected_max_tokens "$preset")"
   if ! FITQ_HOST_MEM_KIB=$((64 * 1024 * 1024)) env -u TF_FLASHNEXT_PLE_HOLD -u TF_DFLASH2_SUFFIX "$START" --ignore-card-check --dry-run --preset "$preset" >"$out" 2>"$err" \
     || ! grep -q -- "--kv-cache fp8" "$out" \
+    || ! grep -q -- "--max-tokens $want_max_tokens" "$out" \
+    || [[ "$(grep -o -- '--max-tokens' "$out" | wc -l | tr -d ' ')" != "1" ]] \
     || grep -q -- "--prompt-cache-gib" "$out" \
     || grep -q -- "--no-thinking" "$out"; then
     fail "1.$preset default mode"; cat "$out" "$err"
@@ -145,7 +159,7 @@ for preset in "${ALL_PRESETS[@]}"; do
       fi
       ;;
     rtx-16gb-no-offload)
-      if grep -q -- "--context 16384 --parallel 1 --kv-cache fp8 --no-drafts" "$out" \
+      if grep -q -- "--context 16384 --parallel 1 --kv-cache fp8 --max-tokens 16384 --no-drafts" "$out" \
         && grep -q "TF_FLASHNEXT_CHUNK=128" "$out" \
         && grep -q "Qwen4-35B-A3B-FITQ-3.00bpw" "$out" \
         && ! grep -q -- "--drafter" "$out" \
@@ -276,6 +290,43 @@ if FITQ_HOST_MEM_KIB=$((16 * 1024 * 1024)) env -u FITQ_IGNORE_RAM_CHECK "$START"
   pass "10c 16 GiB host RAM accepted on rtx-16gb-no-offload"
 else
   fail "10c 16 GiB host RAM on rtx-16gb-no-offload"; cat "$TMP/ram16_nooff.out" "$TMP/ram16_nooff.err"
+fi
+
+# 11. serve_name preset (rtx-pro-6000-5bpw): --name qwen4-35b-a3b by default; explicit --name (both
+# forms) and a folder already named serve_name suppress it; explicit --max-tokens overrides the default.
+if FITQ_HOST_MEM_KIB=$((64 * 1024 * 1024)) run_start "$TMP/serve_name.out" "$TMP/serve_name.err" --preset rtx-pro-6000-5bpw \
+  && grep -q -- "--name qwen4-35b-a3b" "$TMP/serve_name.out" \
+  && grep -q -- "--max-tokens 262144" "$TMP/serve_name.out"; then
+  pass "11a rtx-pro-6000-5bpw passes preset serve_name and default --max-tokens 262144"
+else
+  fail "11a rtx-pro-6000-5bpw serve_name"; cat "$TMP/serve_name.out" "$TMP/serve_name.err"
+fi
+
+if FITQ_HOST_MEM_KIB=$((64 * 1024 * 1024)) run_start "$TMP/serve_name_override.out" "$TMP/serve_name_override.err" --preset rtx-pro-6000-5bpw -- --name custom-name \
+  && grep -q -- "--name custom-name" "$TMP/serve_name_override.out" \
+  && ! grep -q -- "--name qwen4-35b-a3b" "$TMP/serve_name_override.out" \
+  && FITQ_HOST_MEM_KIB=$((64 * 1024 * 1024)) run_start "$TMP/serve_name_eq.out" "$TMP/serve_name_eq.err" --preset rtx-pro-6000-5bpw -- --name=custom2 \
+  && grep -q -- "--name=custom2" "$TMP/serve_name_eq.out" \
+  && ! grep -q -- "--name qwen4-35b-a3b" "$TMP/serve_name_eq.out"; then
+  pass "11b explicit --name (separate and = forms) overrides preset serve_name"
+else
+  fail "11b explicit --name overrides preset serve_name"; cat "$TMP/serve_name_override.out" "$TMP/serve_name_eq.out"
+fi
+
+if FITQ_HOST_MEM_KIB=$((64 * 1024 * 1024)) run_start "$TMP/serve_name_leaf.out" "$TMP/serve_name_leaf.err" --preset rtx-pro-6000-5bpw --model "$TMP/qwen4-35b-a3b" \
+  && ! grep -q -- "--name qwen4-35b-a3b" "$TMP/serve_name_leaf.out"; then
+  pass "11c folder already named serve_name needs no --name"
+else
+  fail "11c folder named serve_name"; cat "$TMP/serve_name_leaf.out" "$TMP/serve_name_leaf.err"
+fi
+
+if FITQ_HOST_MEM_KIB=$((64 * 1024 * 1024)) run_start "$TMP/max_tokens_override.out" "$TMP/max_tokens_override.err" --preset rtx-pro-6000-5bpw -- --max-tokens 4096 \
+  && grep -q -- "--max-tokens 4096" "$TMP/max_tokens_override.out" \
+  && ! grep -q -- "--max-tokens 262144" "$TMP/max_tokens_override.out" \
+  && [[ "$(grep -o -- '--max-tokens' "$TMP/max_tokens_override.out" | wc -l | tr -d ' ')" == "1" ]]; then
+  pass "11d explicit --max-tokens overrides server default 262144 exactly once"
+else
+  fail "11d explicit --max-tokens override"; cat "$TMP/max_tokens_override.out" "$TMP/max_tokens_override.err"
 fi
 
 if [[ "$FAILS" -eq 0 ]]; then

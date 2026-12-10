@@ -1,0 +1,38 @@
+# RTX PRO 6000 Blackwell 96 GB (sm_120, 188 SMs): 5.00 bpw + FITQ-6 DFlash2 drafter (text-only), auto (up to 256K) x 8 (2.10M KV + device prompt cache).
+# Lasse (Maxrio9 / @lasse_ai) and Niklas Lenz (Nipale-ai / @niklaslenz_ai), equal co-authors.
+#
+# Refreshed 5.00 bpw (547bafe7, 32,672 tensors) is text-only (0 vision tensors, like 6.00 bpw ab93977e;
+# 4.00 bpw 4067a980 is the highest quant that bundles the 333-tensor vision tower).
+# context = "auto" omits --context so TensorFold's cuda_auto_window.zig auto-sizes up to the engine's 262,144 (256K)
+# ceiling against remaining VRAM after TENSORFOLD_MEMORY_RESERVE_GIB (default max(1 GiB, total/32) = 3.0 GiB on 96 GB).
+#
+# VRAM budget on 96 GB (95.59 GiB): ~21.35 GiB trunk + DFlash2 + scratch (~29 GiB boot VRAM),
+# 8 x 3.65 GiB/stream FP8 KV (~29.2 GiB worst-case full saturation) -> 2,097,152 (2.10M) simultaneous
+# KV tokens while keeping ~20-24 GiB of device-resident prompt cache for fastest multi-turn TTFT and generous headroom
+# against Windows 11 WDDM desktop compositor / soft VRAM paging.
+# Override with `-ExtraArgs '--parallel','14'` (or `-- --parallel 14`) for 3.67M KV (host prompt cache).
+#
+# tools/start.{sh,ps1} enables TF_DFLASH2_SUFFIX=1 by default in both serving and --bench (exact KL=0.0
+# hybrid suffix drafter; set TF_DFLASH2_SUFFIX=0 to disable for isolated ablations).
+
+name = "rtx-pro-6000-5bpw"
+title = "RTX PRO 6000 Blackwell 96 GB: 5.00 bpw + FITQ-6 DFlash2, auto (up to 256K) x 8 (2.10M KV + device prompt cache)"
+card_class = "rtx-pro-6000"
+default_for_class = false
+sm = "120"
+pack = "Qwen4-35B-A3B-FITQ-5.00bpw"
+# Served model id (/v1/models) differs from the pack folder name; tools/start.{ps1,sh} pass
+# --name qwen4-35b-a3b unless an explicit --name is given after --. This preset entry is the single
+# source for the served id; aktor-verify's model_aliases are only case-insensitive disambiguation
+# hints (for multi-model servers), so no manifest entry needs to stay in sync with it.
+serve_name = "qwen4-35b-a3b"
+drafter = "Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw"
+context = "auto"
+parallel = 8
+env = { TF_FLASHNEXT_DFLASH2_PLAIN_STREAMS = "9" }
+
+# Real-hardware evidence in this repo (receipts/):
+evidence = [
+  "receipts/fitq-5p00-547bafe7-refresh-20261208/README.md: refreshed 5.00 bpw (547bafe7, 44.17 GB, 21.35 GiB card-resident trunk, KL 0.01922, top-1 95.40%, 4 HC flips, 32,672 tensors text-only) KL and serve parity receipt",
+  "receipts/blackwell-fitq-high-context-presets-34263ee0d-20261208/README.md: RTX PRO 6000 96 GB 262,144 FP8 KV budget (3.65 GiB/stream with DFlash2, --parallel 8 keeps device-resident prompt cache)",
+]

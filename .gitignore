@@ -22,6 +22,9 @@ __pycache__/
 .env
 .DS_Store
 
+# Visual Studio workspace cache
+.vs/
+
 # Local engine checkout, toolchain and downloaded packs (scripts/install.sh)
 /engine/
 /weights/

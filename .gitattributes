@@ -1,0 +1,3 @@
+# Keep patch files strictly LF so pinned SHA-256 hashes in ENGINE_PIN.json
+# and git apply against upstream LF checkouts survive Windows core.autocrlf=true.
+*.patch text eol=lf

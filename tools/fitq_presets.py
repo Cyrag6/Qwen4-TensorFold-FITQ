@@ -95,6 +95,14 @@ def emit(**kv) -> None:
         print(f"{key}={shlex.quote(str(value))}")
 
 
+def emit_any(fmt: str, kv: dict) -> None:
+    """Shell assignments (install.sh/start.sh) or one JSON object (the PowerShell ports)."""
+    if fmt == "json":
+        print(json.dumps(kv))
+    else:
+        emit(**kv)
+
+
 def cmd_list(args, pin, packs, classes, presets) -> int:
     print("Presets (only card classes with a real-hardware receipt in this repo):")
     for name, p in presets.items():
@@ -125,8 +133,8 @@ def cmd_detect(args, pin, packs, classes, presets) -> int:
         if best is None or need > int(best[1].get("min_vram_mib", 0)):
             best = (cname, c)
     if best is None:
-        emit(DETECT_CLASS="", DETECT_STATUS="unsupported", DETECT_PRESET="", DETECT_LABEL="",
-             DETECT_NOTE=f"compute capability {cap or 'unknown'} is not a supported Blackwell target (sm_120 or sm_121)")
+        emit_any(args.format, dict(DETECT_CLASS="", DETECT_STATUS="unsupported", DETECT_PRESET="", DETECT_LABEL="",
+                                   DETECT_NOTE=f"compute capability {cap or 'unknown'} is not a supported Blackwell target (sm_120 or sm_121)"))
         return 0
     cname, c = best
     preset = ""
@@ -135,8 +143,8 @@ def cmd_detect(args, pin, packs, classes, presets) -> int:
             if p.get("card_class") == cname and p.get("default_for_class"):
                 preset = name
                 break
-    emit(DETECT_CLASS=cname, DETECT_STATUS=str(c.get("status", "pending")), DETECT_PRESET=preset,
-         DETECT_LABEL=str(c.get("label", cname)), DETECT_NOTE=str(c.get("note", "")))
+    emit_any(args.format, dict(DETECT_CLASS=cname, DETECT_STATUS=str(c.get("status", "pending")), DETECT_PRESET=preset,
+                                DETECT_LABEL=str(c.get("label", cname)), DETECT_NOTE=str(c.get("note", ""))))
     return 0
 
 
@@ -150,6 +158,12 @@ def cmd_resolve(args, pin, packs, classes, presets) -> int:
             sys.stderr.write(f"Error: unknown preset {args.preset!r}.\n")
         sys.stderr.write(f"Presets: {', '.join(presets) or 'none'} (see --list-presets).\n")
         return 2
+    serve_name = p.get("serve_name", "")
+    if not isinstance(serve_name, str) or (serve_name and not re.fullmatch(r"[^\s]+", serve_name)):
+        raise SystemExit(f"Error: preset {args.preset!r} has invalid serve_name {serve_name!r} (expected a single model-id token without whitespace; omit it to serve the pack name).")
+    # serve_name is authoritative here (the preset is the single source for the served id).
+    # aktor-verify's model_aliases are only case-insensitive disambiguation hints for
+    # multi-model servers, so no manifest entry needs to stay in sync with serve_name.
     pk = pack_info(pin, packs, p["pack"])
     drafter = str(p.get("drafter", "off"))
     dk = pack_info(pin, packs, drafter) if drafter != "off" else None
@@ -166,13 +180,14 @@ def cmd_resolve(args, pin, packs, classes, presets) -> int:
         if ctx_val <= 0:
             raise SystemExit(f"Error: preset {args.preset!r} has invalid context {raw_ctx!r}.")
         preset_ctx = ctx_val
-    emit(
+    emit_any(args.format, dict(
         PRESET_NAME=args.preset,
         PRESET_TITLE=p.get("title", ""),
         PRESET_CLASS=p.get("card_class", ""),
         PRESET_SM=sm,
         PRESET_CONTEXT=preset_ctx,
         PRESET_PARALLEL=int(p["parallel"]),
+        PRESET_SERVE_NAME=serve_name,
         PRESET_ENV=[f"{k}={v}" for k, v in env.items()],
         PRESET_ARGS=[str(x) for x in serve_args],
         PACK_NAME=pk["name"], PACK_REPO=pk["repo"], PACK_FILE=pk["file"], PACK_BYTES=pk["bytes"],
@@ -184,16 +199,18 @@ def cmd_resolve(args, pin, packs, classes, presets) -> int:
         DRAFTER_STATUS=dk["status"] if dk else "", DRAFTER_FILES=dk["files"] if dk else [],
         ENGINE_REPO=eng["repo"], ENGINE_BRANCH=eng["branch"], ENGINE_COMMIT=eng["commit"],
         ENGINE_ZIG=eng.get("toolchain", {}).get("zig", ""), ENGINE_CUDA=eng.get("toolchain", {}).get("cuda", ""),
-        GRAMMAR_LIB=grammar.get("library", ""), XGRAMMAR_REPO=grammar.get("xgrammar_repo", ""),
+        GRAMMAR_LIB=grammar.get("library", ""),
+        GRAMMAR_LIB_WINDOWS=(eng.get("windows") or {}).get("grammar_library", "tfgrammar.dll"),
+        XGRAMMAR_REPO=grammar.get("xgrammar_repo", ""),
         XGRAMMAR_TAG=grammar.get("xgrammar_tag", ""), XGRAMMAR_COMMIT=grammar.get("xgrammar_commit", ""),
-    )
+    ))
     return 0
 
 
 def cmd_pack(args, pin, packs, classes, presets) -> int:
     pk = pack_info(pin, packs, args.pack)
-    emit(PACK_NAME=pk["name"], PACK_REPO=pk["repo"], PACK_FILE=pk["file"], PACK_BYTES=pk["bytes"],
-         PACK_SHA256=pk["sha256"], PACK_STATUS=pk["status"], PACK_FILES=pk["files"])
+    emit_any(args.format, dict(PACK_NAME=pk["name"], PACK_REPO=pk["repo"], PACK_FILE=pk["file"], PACK_BYTES=pk["bytes"],
+                               PACK_SHA256=pk["sha256"], PACK_STATUS=pk["status"], PACK_FILES=pk["files"]))
     return 0
 
 
@@ -246,11 +263,14 @@ def main() -> int:
     d = sub.add_parser("detect")
     d.add_argument("--compute-cap", required=True)
     d.add_argument("--vram-mib", type=int)
+    d.add_argument("--format", choices=("shell", "json"), default="shell")
     r = sub.add_parser("resolve")
     r.add_argument("preset")
     r.add_argument("--arch", default="")
+    r.add_argument("--format", choices=("shell", "json"), default="shell")
     k = sub.add_parser("pack")
     k.add_argument("pack")
+    k.add_argument("--format", choices=("shell", "json"), default="shell")
     hl = sub.add_parser("header-length")
     hl.add_argument("file")
     so = sub.add_parser("sources")

@@ -1,0 +1,889 @@
+diff --git a/zig/kernels/cuda/fn_int4.cu b/zig/kernels/cuda/fn_int4.cu
+index 0c5e5ca3a..fb232b9fe 100644
+--- a/zig/kernels/cuda/fn_int4.cu
++++ b/zig/kernels/cuda/fn_int4.cu
+@@ -450,8 +450,8 @@ __global__ void __launch_bounds__(WR * WC * 32)
+ 
+ // A pass takes 1 or 2 16-row tiles, and the bits are the same either way.
+ #define TF_INT4(GS, NT, MT, MATS, EPI) template __global__ void tf_fn_int4::int4_kernel<GS, NT, MT, MATS, EPI, 4>( \
+-    const __nv_bfloat16*, int, int, const uint32_t*, const __half*, int, int, const int*, const int*, const int*, int, \
+-    void*, int, float, int);
++    const __nv_bfloat16* __restrict__, int, int, const uint32_t* __restrict__, const __half* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, int, \
++    void* __restrict__, int, float, int);
+ #define TF_INT4_NT(GS, MATS, EPI) TF_INT4(GS, 1, 1, MATS, EPI) TF_INT4(GS, 2, 1, MATS, EPI) TF_INT4(GS, 4, 1, MATS, EPI) \
+     TF_INT4(GS, 1, 2, MATS, EPI) TF_INT4(GS, 2, 2, MATS, EPI) TF_INT4(GS, 4, 2, MATS, EPI)
+ TF_INT4_NT(128, 2, 2)
+@@ -462,7 +462,7 @@ TF_INT4_NT(128, 1, 3)
+ 
+ // Items of up to 64 pairs, fp32 / bf16 out, groups of 128, 2 stages.
+ #define TF_INT4_PROMPT(GS, EPI, ST) template __global__ void tf_fn_int4::int4_prompt_kernel<GS, 1, EPI, 2, 4, 2, 4, ST>( \
+-    const __nv_bfloat16*, int, int, const uint32_t*, const __half*, int, int, const int*, const int*, const int*, void*, \
++    const __nv_bfloat16* __restrict__, int, int, const uint32_t* __restrict__, const __half* __restrict__, int, int, const int* __restrict__, const int* __restrict__, const int* __restrict__, void* __restrict__, \
+     int, float, int);
+ TF_INT4_PROMPT(128, 0, 2)
+ TF_INT4_PROMPT(128, 3, 2)
+@@ -472,6 +472,6 @@ TF_INT4_PROMPT(128, 3, 2)
+ 
+ // tiles a warp (64 rows x 128 columns a block), 3 stages (cuda/int4.zig prompt_gu), the same per-output arithmetic.
+ #define TF_INT4_PROMPT_GU(WR, WC, RT, WN, ST) template __global__ void tf_fn_int4::int4_prompt_kernel<128, 2, 2, WR, WC, \
+-    RT, WN, ST>(const __nv_bfloat16*, int, int, const uint32_t*, const __half*, int, int, const int*, const int*, \
+-    const int*, void*, int, float, int);
++    RT, WN, ST>(const __nv_bfloat16* __restrict__, int, int, const uint32_t* __restrict__, const __half* __restrict__, int, int, const int* __restrict__, const int* __restrict__, \
++    const int* __restrict__, void* __restrict__, int, float, int);
+ TF_INT4_PROMPT_GU(2, 4, 2, 4, 3)
+diff --git a/zig/src/core/checkpoint.zig b/zig/src/core/checkpoint.zig
+index 72f026810..5fa3d6889 100644
+--- a/zig/src/core/checkpoint.zig
++++ b/zig/src/core/checkpoint.zig
+@@ -271,7 +271,9 @@ pub const Checkpoint = struct {
+     /// `releaseExcept`; `page_cache` false leaves the files in the page cache (safetensors.File.releaseExceptCache).
+     pub fn releaseExceptCache(self: *const Checkpoint, keep: []const []const u8, page_cache: bool) void {
+         for (self.files.items) |*f| f.releaseExceptCache(keep, self.gpa, page_cache);
+-        @import("sys").working_set.release();
++        // SetProcessWorkingSetSize(-1, -1) trims the entire process working set: skip it when runtime-kept
++        // ranges (such as the 20.8 GB PLE table) must stay hot instead of soft-faulting back in.
++        if (keep.len == 0) @import("sys").working_set.release();
+     }
+ 
+     /// Every tensor named `short`... read into the page cache by `readers` threads of their own until `join`.
+diff --git a/zig/src/core/direct_io.zig b/zig/src/core/direct_io.zig
+index d61c9cdcd..2edbf4910 100644
+--- a/zig/src/core/direct_io.zig
++++ b/zig/src/core/direct_io.zig
+@@ -24,9 +24,11 @@ pub const File = struct {
+     fd: platform.c.fd_t,
+     direct: bool,
+ 
+-    /// `path` read-only, direct when its file system allows it, else through the page cache.
++    /// `path` read-only, direct when its file system allows it, else through the page cache. Windows always
++    /// reads through the cache: FILE_FLAG_NO_BUFFERING cannot be cleared on a live handle (no fcntl) and
++    /// refuses a file whose last sector is partial, which every FITQ pack is.
+     pub fn open(path: [:0]const u8) !File {
+-        if (builtin.os.tag == .linux or builtin.os.tag == .windows) {
++        if (builtin.os.tag == .linux) {
+             const fd = platform.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECT = true });
+             if (fd >= 0) return .{ .fd = fd, .direct = true };
+         }
+diff --git a/zig/src/core/runtime_sha256.zig b/zig/src/core/runtime_sha256.zig
+index 3e65f4f2f..2c22b3adb 100644
+--- a/zig/src/core/runtime_sha256.zig
++++ b/zig/src/core/runtime_sha256.zig
+@@ -2,7 +2,19 @@
+ const std = @import("std");
+ const builtin = @import("builtin");
+ const blocks = @import("sha256_blocks.zig");
+-const linuxAuxval = if (builtin.link_libc) std.c.getauxval else std.os.linux.getauxval;
++/// Linux's aux vector entry point, fixed at comptime: libc's getauxval when linked with it (the
++/// executable startup's own table), the raw syscall table otherwise. `void` elsewhere, where neither
++/// entry point exists and `armSha2Available` is pruned.
++const linuxAuxval = if (builtin.os.tag == .linux)
++    (if (builtin.link_libc) std.c.getauxval else std.os.linux.getauxval)
++else
++    void;
++
++fn armSha2Available() bool {
++    if (comptime builtin.os.tag == .linux)
++        return linuxAuxval(std.elf.AT.HWCAP) & std.os.linux.HWCAP.SHA2 != 0;
++    return false;
++}
+ pub const Mode = enum { auto, software, hardware };
+ pub const Backend = enum { software, arm_sha2, x86_sha };
+ 
+@@ -25,9 +37,8 @@ fn cpuid(leaf: u32) [4]u32 {
+ pub fn available() Backend {
+     if (builtin.zig_backend == .stage2_c) return .software;
+     if (builtin.cpu.arch == .aarch64) {
+-        if (builtin.os.tag == .linux) {
+-            if (linuxAuxval(std.elf.AT.HWCAP) & std.os.linux.HWCAP.SHA2 != 0) return .arm_sha2;
+-        } else if (builtin.os.tag == .macos) {
++        if (armSha2Available()) return .arm_sha2;
++        if (builtin.os.tag == .macos) {
+             var yes: c_int = 0;
+             var len: usize = @sizeOf(c_int);
+             if (std.c.sysctlbyname("hw.optional.arm.FEAT_SHA256", &yes, &len, null, 0) == 0 and
+@@ -112,11 +123,13 @@ pub const Hash = struct {
+ test "runtime SHA256: Linux auxv uses the entry point matching the executable startup" {
+     comptime {
+         if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
++            // The startup's own table decides: libc's getauxval when linked with it, the raw syscall otherwise.
+             if (builtin.link_libc) {
+                 std.debug.assert(linuxAuxval == std.c.getauxval);
+             } else {
+                 std.debug.assert(linuxAuxval == std.os.linux.getauxval);
+             }
++            _ = &armSha2Available;
+         }
+     }
+ }
+diff --git a/zig/src/cuda/arena.zig b/zig/src/cuda/arena.zig
+index a3f62732c..1f3fc66b4 100644
+--- a/zig/src/cuda/arena.zig
++++ b/zig/src/cuda/arena.zig
+@@ -195,7 +195,7 @@ pub const Plain = struct {
+ 
+ /// CUDA's virtual memory management: one reserved virtual range, chunks of the recommended granularity mapped in order.
+ pub const Vmm = struct {
+-    lib: std.DynLib,
++    lib: @import("sys").DynLib,
+     device: abi.Device,
+     prop: Prop,
+     granularity: usize,
+@@ -238,7 +238,7 @@ pub const Vmm = struct {
+     pub fn open(d: *const Driver, device: abi.Device, va_bytes: usize) Error!Vmm {
+         var vmm_ok: c_int = 0;
+         if (d.api.cuDeviceGetAttribute(&vmm_ok, .virtual_memory_management_supported, device) != abi.success or vmm_ok == 0) return error.Unsupported; // VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED
+-        var lib = std.DynLib.open("libcuda.so.1") catch return error.DriverUnavailable;
++        var lib = @import("sys").DynLib.open(@import("sys").cuda_driver) catch return error.DriverUnavailable;
+         errdefer lib.close();
+         var api: Api = undefined;
+         const names = .{ .{ "reserve", "cuMemAddressReserve" }, .{ "addressFree", "cuMemAddressFree" }, .{ "create", "cuMemCreate" }, .{ "release", "cuMemRelease" }, .{ "map", "cuMemMap" }, .{ "unmap", "cuMemUnmap" }, .{ "setAccess", "cuMemSetAccess" }, .{ "granularity", "cuMemGetAllocationGranularity" } };
+diff --git a/zig/src/fabric/tp/mailbox_abi.zig b/zig/src/fabric/tp/mailbox_abi.zig
+index 704c0bf54..042211cd2 100644
+--- a/zig/src/fabric/tp/mailbox_abi.zig
++++ b/zig/src/fabric/tp/mailbox_abi.zig
+@@ -294,12 +294,12 @@ pub fn tableArgs(l: Layout, p: Places, me: u32) MailArgsN {
+ 
+ /// Driver calls the runtime's table does not carry (page-locking memory this process mapped itself).
+ pub const HostRegister = struct {
+-    lib: std.DynLib,
++    lib: @import("sys").DynLib,
+     register: *const fn (?*anyopaque, usize, c_uint) callconv(.c) cuda.abi.Result,
+     unregister: *const fn (?*anyopaque) callconv(.c) cuda.abi.Result,
+ 
+     pub fn open() !HostRegister {
+-        var lib = std.DynLib.open("libcuda.so.1") catch return error.DriverUnavailable;
++        var lib = @import("sys").DynLib.open(@import("sys").cuda_driver) catch return error.DriverUnavailable;
+         errdefer lib.close();
+         return .{
+             .register = lib.lookup(@FieldType(HostRegister, "register"), "cuMemHostRegister_v2") orelse return error.MissingSymbol,
+@@ -316,13 +316,13 @@ const ipc_lazy_peer = 1;
+ 
+ /// CUDA IPC (the runtime's table does not carry it): one rank's device allocation mapped into another process.
+ pub const Ipc = struct {
+-    lib: std.DynLib,
++    lib: @import("sys").DynLib,
+     get: *const fn (*IpcHandle, DevicePtr) callconv(.c) cuda.abi.Result,
+     open: *const fn (*DevicePtr, IpcHandle, c_uint) callconv(.c) cuda.abi.Result,
+     close: *const fn (DevicePtr) callconv(.c) cuda.abi.Result,
+ 
+     pub fn load() !Ipc {
+-        var lib = std.DynLib.open("libcuda.so.1") catch return error.DriverUnavailable;
++        var lib = @import("sys").DynLib.open(@import("sys").cuda_driver) catch return error.DriverUnavailable;
+         errdefer lib.close();
+         return .{
+             .get = lib.lookup(@FieldType(Ipc, "get"), "cuIpcGetMemHandle") orelse return error.MissingSymbol,
+@@ -426,17 +426,21 @@ pub const Region = struct {
+     dev: DevicePtr,
+ 
+     /// Rank 0 creates and sizes the file before anyone learns its name, the others open it, then rank 0 unlinks it.
++    /// Windows has no /dev/shm shared mmap here (CreateFileMapping/MapViewOfFile could carry it, unvalidated):
++    /// the mailbox refuses cleanly there instead of failing to compile; single-GPU serving never maps a region.
+     pub fn map(d: *const cuda.Driver, hr: *const HostRegister, peers: Peers, len: usize) !Region {
++        if (comptime @import("builtin").os.tag == .windows) return error.SharedMemoryUnavailable;
++        const c = @import("sys").c;
+         var name: [64]u8 = @splat(0);
+-        var fd: std.c.fd_t = -1;
++        var fd: c.fd_t = -1;
+         defer if (fd >= 0) {
+-            _ = std.c.close(fd);
++            _ = c.close(fd);
+         };
+         if (peers.rank == 0) blk: {
+-            const s = std.fmt.bufPrint(name[1..63], "/dev/shm/tf-tp-{d}-{x}", .{ std.c.getpid(), sock.nowNs() }) catch break :blk;
++            const s = std.fmt.bufPrint(name[1..63], "/dev/shm/tf-tp-{d}-{x}", .{ c.getpid(), sock.nowNs() }) catch break :blk;
+             name[1 + s.len] = 0;
+-            fd = std.c.open(name[1 .. 1 + s.len :0], .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
+-            if (fd >= 0 and std.c.ftruncate(fd, @intCast(len)) == 0) name[0] = @intCast(s.len);
++            fd = c.open(name[1 .. 1 + s.len :0], .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
++            if (fd >= 0 and c.ftruncate(fd, @intCast(len)) == 0) name[0] = @intCast(s.len);
+         }
+         // an empty name tells the other ranks that rank 0 failed (they must not wait for a name that never comes)
+         try peers.broadcast(&name);
+@@ -444,13 +448,13 @@ pub const Region = struct {
+         if (n == 0) return error.SharedMemoryUnavailable;
+         const path = name[1 .. 1 + n :0];
+         if (peers.rank != 0) {
+-            fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, @as(std.c.mode_t, 0));
++            fd = c.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, @as(c.mode_t, 0));
+         }
+         if (!try peers.every(fd >= 0)) return error.SharedMemoryUnavailable;
+         const mem = try posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+         errdefer posix.munmap(mem);
+         try peers.same("mapped", "mailbox mapping");
+-        if (peers.rank == 0) _ = std.c.unlink(path);
++        if (peers.rank == 0) _ = c.unlink(path);
+         try d.check(hr.register(mem.ptr, len, 1 | 2), "cuMemHostRegister"); // PORTABLE | DEVICEMAP
+         errdefer _ = hr.unregister(mem.ptr);
+         var dev: DevicePtr = 0;
+@@ -460,7 +464,7 @@ pub const Region = struct {
+ 
+     pub fn unmap(r: Region, hr: *const HostRegister) void {
+         _ = hr.unregister(r.mem.ptr);
+-        posix.munmap(r.mem);
++        if (comptime @import("builtin").os.tag != .windows) posix.munmap(r.mem);
+     }
+ };
+ 
+diff --git a/zig/src/families/flashnext/cuda_fitq_pipe.zig b/zig/src/families/flashnext/cuda_fitq_pipe.zig
+index 0a109acc5..c1cae6d3f 100644
+--- a/zig/src/families/flashnext/cuda_fitq_pipe.zig
++++ b/zig/src/families/flashnext/cuda_fitq_pipe.zig
+@@ -8,8 +8,9 @@ pub const slots = 4;
+ 
+ /// Monotonic nanoseconds (the load's stage counters).
+ pub fn nowNs() u64 {
+-    var ts: std.os.linux.timespec = undefined;
+-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
++    const c = @import("sys").c;
++    var ts: c.timespec = undefined;
++    _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
+     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+ }
+ 
+@@ -28,10 +29,16 @@ pub const Pipe = struct {
+     /// An event recorded after the slot's last transfer, not yet waited for.
+     busy: [slots]bool = @splat(false),
+     next: usize = 0,
++    /// Independent Windows FILE_OBJECT for `source.fd` so uploads do not serialize with PLE workers on FILE_OBJECT->Lock.
++    win_fd: ?std.Io.File.Handle = null,
++    win_fd_src: ?std.Io.File.Handle = null,
+ 
+     /// The stream drained, then the ring freed.
+     pub fn deinit(p: *Pipe, stream: cuda.Stream) void {
+         stream.synchronize() catch {};
++        if (comptime @import("builtin").os.tag == .windows) {
++            if (p.win_fd) |h| @import("sys").c.closeHandle(h);
++        }
+         for (&p.bufs, &p.events) |*b, *e| {
+             if (e.*) |*ev| ev.deinit();
+             if (b.*) |*buf| buf.free();
+@@ -70,15 +77,16 @@ pub const Pipe = struct {
+     }
+ 
+     /// `bytes` into `out` (the same length): from the file by pread when they lie in the mapped source, else a copy.
+-    fn fill(p: *const Pipe, out: []u8, bytes: []const u8) void {
++    fn fill(p: *Pipe, out: []u8, bytes: []const u8) void {
+         if (p.source) |src| {
+             const lo = @intFromPtr(bytes.ptr);
+             const base = @intFromPtr(src.base);
+             if (lo >= base and lo - base + bytes.len <= src.len) {
++                const fd = p.readHandle(src.fd);
+                 var done: usize = 0;
+                 while (done < bytes.len) {
+-                    const got = std.os.linux.pread(src.fd, out[done..].ptr, bytes.len - done, @intCast(lo - base + done));
+-                    if (std.os.linux.errno(got) != .SUCCESS or got == 0) break;
++                    const got = preadAt(fd, out[done..].ptr, bytes.len - done, lo - base + done);
++                    if (got == 0) break;
+                     done += got;
+                 }
+                 @memcpy(out[done..bytes.len], bytes[done..]); // what pread did not bring (an error) comes from the mapp
+@@ -87,4 +95,25 @@ pub const Pipe = struct {
+         }
+         @memcpy(out[0..bytes.len], bytes);
+     }
++
++    fn readHandle(p: *Pipe, src_fd: std.Io.File.Handle) std.Io.File.Handle {
++        if (comptime @import("builtin").os.tag != .windows) return src_fd;
++        if (p.win_fd_src != src_fd) {
++            if (p.win_fd) |old| @import("sys").c.closeHandle(old);
++            p.win_fd = @import("sys").c.reopenReadSequential(src_fd);
++            p.win_fd_src = src_fd;
++        }
++        return p.win_fd orelse src_fd;
++    }
+ };
++
++/// Positional read of `len` bytes at `offset` (0 on error, like the pread loop above treats it). On Windows
++/// `std.Io.File.Handle` is a HANDLE rather than a CRT fd, so the platform layer exposes both entry points.
++fn preadAt(fd: std.Io.File.Handle, buf: [*]u8, len: usize, offset: usize) usize {
++    const c = @import("sys").c;
++    const got = if (comptime @import("builtin").os.tag == .windows)
++        c.preadHandle(fd, buf, len, @intCast(offset))
++    else
++        c.pread(fd, buf, len, @intCast(offset));
++    return if (got > 0) @intCast(got) else 0;
++}
+diff --git a/zig/src/families/flashnext/cuda_lanes_dflash.zig b/zig/src/families/flashnext/cuda_lanes_dflash.zig
+index dd155b45d..9914b8512 100644
+--- a/zig/src/families/flashnext/cuda_lanes_dflash.zig
++++ b/zig/src/families/flashnext/cuda_lanes_dflash.zig
+@@ -421,8 +421,8 @@ fn keepsTogether(self: anytype, requests: []const be.DraftRequest) !void {
+ fn plainLog(dr: *const df.Drafter, streams: usize, positions: u64, plain: bool) void {
+     const v = std.c.getenv("TF_FLASHNEXT_DEPTH_LOG") orelse return;
+     if (!std.mem.eql(u8, std.mem.span(v), "2")) return;
+-    var ts: std.c.timespec = undefined;
+-    _ = std.c.clock_gettime(.REALTIME, &ts);
++    var ts: @import("sys").c.timespec = undefined;
++    _ = @import("sys").c.clock_gettime(@import("sys").c.CLOCK.REALTIME, &ts);
+     const ms = @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+     const mean = if (streams > 0) positions / streams else 0;
+     std.log.info("dflash2 draft call: t {d} streams {d} mean context {d} plain {d}; plain calls {d} of {d}", .{ ms, streams, mean, @intFromBool(plain), dr.plain_asks, dr.asks });
+diff --git a/zig/src/families/flashnext/cuda_lanes_verify.zig b/zig/src/families/flashnext/cuda_lanes_verify.zig
+index fa97fa715..5eab9bb8b 100644
+--- a/zig/src/families/flashnext/cuda_lanes_verify.zig
++++ b/zig/src/families/flashnext/cuda_lanes_verify.zig
+@@ -175,8 +175,8 @@ fn rankExtra(self: anytype, idss: []const []const u32, rows: []u32) @import("cud
+ fn passLog(windows_n: usize, rows: usize) void {
+     const v = std.c.getenv("TF_FLASHNEXT_DEPTH_LOG") orelse return;
+     if (!std.mem.eql(u8, std.mem.span(v), "2")) return;
+-    var ts: std.c.timespec = undefined;
+-    _ = std.c.clock_gettime(.REALTIME, &ts);
++    var ts: @import("sys").c.timespec = undefined;
++    _ = @import("sys").c.clock_gettime(@import("sys").c.CLOCK.REALTIME, &ts);
+     const ms = @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+     std.log.info("verify pass: t {d} windows {d} rows {d}", .{ ms, windows_n, rows });
+ }
+diff --git a/zig/src/families/flashnext/cuda_load_ahead.zig b/zig/src/families/flashnext/cuda_load_ahead.zig
+index f04fc15eb..e00dafd0b 100644
+--- a/zig/src/families/flashnext/cuda_load_ahead.zig
++++ b/zig/src/families/flashnext/cuda_load_ahead.zig
+@@ -251,8 +251,8 @@ pub fn finishUploads(k: anytype) !void {
+             return @as(f64, @floatFromInt(ns)) / 1e9;
+         }
+     }.of;
+-    var cpu: std.os.linux.timespec = undefined;
+-    _ = std.os.linux.clock_gettime(.PROCESS_CPUTIME_ID, &cpu);
++    var cpu: @import("sys").c.timespec = undefined;
++    _ = @import("sys").c.clock_gettime(@import("sys").c.CLOCK.PROCESS_CPUTIME_ID, &cpu);
+     std.log.info("flashnext: load: {d} records, {d:.1} GiB: {d:.1} s inside upload (host copy {d:.1} s, waits for a slot {d:.1} s), the final flush {d:.1} s; process cpu {d:.1} s so far", .{
+         k.up.records,                           @as(f64, @floatFromInt(p.sent)) / (1 << 30), sec(k.up.upload_ns), sec(p.copy_ns), sec(p.wait_ns),
+         sec(@import("cuda_fitq_pipe.zig").nowNs() - t0), @as(f64, @floatFromInt(cpu.sec)) + @as(f64, @floatFromInt(cpu.nsec)) / 1e9,
+diff --git a/zig/src/families/flashnext/cuda_ple_device.zig b/zig/src/families/flashnext/cuda_ple_device.zig
+index afd674e32..979f18d54 100644
+--- a/zig/src/families/flashnext/cuda_ple_device.zig
++++ b/zig/src/families/flashnext/cuda_ple_device.zig
+@@ -11,6 +11,18 @@ const Record = core.fitq.Record;
+ /// The switch: 1 (default) builds the rows on the card where it can (a FITQ table of int8row or exact BF16
+ pub const env = "TF_FLASHNEXT_DEVICE_NGRAM";
+ 
++/// Release a `writableView` mapping. Those exist only where the shared object does; on Windows the table is
++/// held by `anonymous()` (own_view never set), and std.posix.munmap has no UCRT symbol there.
++fn releaseMapped(view: []align(std.heap.page_size_min) u8) void {
++    if (comptime @import("builtin").os.tag == .windows) {
++        // Every caller passes a view it owns (`own_view`/`h.own`); Windows never makes such a view, so this
++        // is a leak the assert should surface rather than a no-op that hides it.
++        std.debug.assert(false);
++        return;
++    }
++    std.posix.munmap(view);
++}
++
+ pub fn on() bool {
+     // the startup check refused every malformed value already, so a plain default stands here
+     return @import("sys").environment.read(bool, env, true) catch true;
+@@ -158,7 +170,7 @@ pub const Table = struct {
+             std.log.info("flashnext: n-gram rows gathered on the host: the table is held {s}={t}, the model file's read-only mapping, which the card cannot map ({s})", .{ ple_fitq.hold_env, t.hold, env });
+             return null;
+         };
+-        errdefer if (h.own) std.posix.munmap(h.view);
++        errdefer if (h.own) releaseMapped(h.view);
+         const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+         const abi = cuda.abi;
+         // the shared object's pages one process at a time (two ranks at once: one refused with INVALID_VALUE)
+@@ -167,7 +179,7 @@ pub const Table = struct {
+         if (t.shared) |*s| s.unlockRegister();
+         d.check(reg, "cuMemHostRegister") catch |err| {
+             std.log.warn("flashnext: n-gram rows gathered on the host: the driver refused to map the table's {d} bytes for the card ({t}; {s})", .{ h.view.len, err, env });
+-            if (h.own) std.posix.munmap(h.view);
++            if (h.own) releaseMapped(h.view);
+             return null;
+         };
+         errdefer _ = d.api.cuMemHostUnregister(h.view.ptr);
+@@ -186,7 +198,7 @@ pub const Table = struct {
+         t.side.deinit();
+         t.tab.free();
+         _ = t.d.api.cuMemHostUnregister(t.view.ptr);
+-        if (t.own_view) std.posix.munmap(t.view);
++        if (t.own_view) releaseMapped(t.view);
+         t.* = undefined;
+     }
+ 
+diff --git a/zig/src/families/flashnext/cuda_ple_fitq.zig b/zig/src/families/flashnext/cuda_ple_fitq.zig
+index 7c2c5b70e..645b7e840 100644
+--- a/zig/src/families/flashnext/cuda_ple_fitq.zig
++++ b/zig/src/families/flashnext/cuda_ple_fitq.zig
+@@ -133,7 +133,7 @@ pub const Table = struct {
+         }
+         errdefer if (t.shared) |*s| s.close();
+         if (t.hold == .anon or t.hold == .mlock) t.held = try anonymous(t.heldBytes());
+-        errdefer if (t.held) |h| std.posix.munmap(h);
++        errdefer if (t.held) |h| releaseAnonymous(h);
+         t.warm = try std.Thread.spawn(.{}, warmAll, .{t});
+         return t;
+     }
+@@ -222,7 +222,7 @@ pub const Table = struct {
+ 
+     pub fn close(t: *Table) void {
+         if (t.warm) |th| th.join();
+-        if (t.held) |h| std.posix.munmap(h);
++        if (t.held) |h| releaseAnonymous(h);
+         if (t.shared) |*s| s.close();
+         if (t.own) |*f| f.close(t.io);
+         t.gpa.destroy(t);
+@@ -278,11 +278,20 @@ pub const Table = struct {
+         stop: std.atomic.Value(bool) = .init(false),
+ 
+         fn run(c: *Copy, err: *?anyerror) void {
++            // On Windows, std.Io.File uses a synchronous HANDLE whose FILE_OBJECT->Lock serializes
++            // concurrent NtReadFile calls; give each worker its own sequential-scan handle.
++            const win_own = if (comptime @import("builtin").os.tag == .windows)
++                @import("sys").c.reopenReadSequential(c.t.file.handle)
++            else
++                null;
++            defer if (comptime @import("builtin").os.tag == .windows) {
++                if (win_own) |h| @import("sys").c.closeHandle(h);
++            };
+             while (!c.stop.load(.monotonic)) {
+                 const i = c.next.fetchAdd(1, .monotonic);
+                 if (i >= c.pieces.len) return;
+                 const p = c.pieces[i];
+-                const n = c.t.file.readPositionalAll(c.t.io, p.dst, p.at) catch |e| {
++                const n = readPiece(c.t.io, c.t.file, win_own, p.dst, p.at) catch |e| {
+                     err.* = e;
+                     return c.stop.store(true, .monotonic);
+                 };
+@@ -355,14 +364,55 @@ pub const Table = struct {
+     }
+ };
+ 
++const MEM_COMMIT: u32 = 0x1000;
++const MEM_RESERVE: u32 = 0x2000;
++const MEM_RELEASE: u32 = 0x8000;
++const PAGE_READWRITE: u32 = 0x04;
++
+ /// `len` bytes of private anonymous memory (at least one page), transparent huge pages advised on Linux.
++/// Windows has no anonymous mmap: VirtualAlloc(MEM_RESERVE | MEM_COMMIT) is demand-zero (no physical pages
++/// faulted until touched), preserves the immediately-writable contract, and avoids per-piece VAD lock contention.
+ pub fn anonymous(len: usize) ![]align(std.heap.page_size_min) u8 {
++    if (comptime @import("builtin").os.tag == .windows) {
++        const m = VirtualAlloc(null, @max(len, 1), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) orelse return error.OutOfMemory;
++        return @as([*]align(std.heap.page_size_min) u8, @alignCast(@ptrCast(m)))[0..@max(len, 1)];
++    }
+     const m = try std.posix.mmap(null, @max(len, 1), .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+     if (@import("builtin").os.tag == .linux) std.posix.madvise(m.ptr, m.len, std.posix.MADV.HUGEPAGE) catch |err|
+         std.log.warn("flashnext: n-gram table: huge pages not advised ({t})", .{err});
+     return m;
+ }
+ 
++/// Positional read of `dst` at `at`: on Windows uses the worker's independent handle when available.
++fn readPiece(io: std.Io, file: std.Io.File, win_own: ?*anyopaque, dst: []u8, at: u64) !usize {
++    if (comptime @import("builtin").os.tag == .windows) {
++        if (win_own) |h| {
++            const c = @import("sys").c;
++            var done: usize = 0;
++            while (done < dst.len) {
++                const got = c.preadHandle(h, dst[done..].ptr, dst.len - done, @intCast(at + done));
++                if (got < 0) return error.ReadFailed;
++                if (got == 0) break;
++                done += @intCast(got);
++            }
++            return done;
++        }
++    }
++    return file.readPositionalAll(io, dst, at);
++}
++
++/// Release memory from `anonymous`.
++pub fn releaseAnonymous(m: []align(std.heap.page_size_min) u8) void {
++    if (comptime @import("builtin").os.tag == .windows) {
++        _ = VirtualFree(m.ptr, 0, MEM_RELEASE);
++    } else {
++        std.posix.munmap(m);
++    }
++}
++
++extern "kernel32" fn VirtualAlloc(addr: ?*anyopaque, size: usize, alloc_type: u32, protect: u32) callconv(.winapi) ?*anyopaque;
++extern "kernel32" fn VirtualFree(addr: *anyopaque, size: usize, free_type: u32) callconv(.winapi) c_int;
++
+ /// A two-shard table file for host tests: a FITQ header, shard 0 int8row and shard 1 exact BF16, parts 64-aligned.
+ pub const Fixture = struct {
+     h: @import("cuda_ple.zig").Hash,
+diff --git a/zig/src/families/flashnext/cuda_ple_fitq_test.zig b/zig/src/families/flashnext/cuda_ple_fitq_test.zig
+index c072db3b3..029d20f35 100644
+--- a/zig/src/families/flashnext/cuda_ple_fitq_test.zig
++++ b/zig/src/families/flashnext/cuda_ple_fitq_test.zig
+@@ -329,7 +329,7 @@ test "FITQ n-gram table, a large file and two ranks without room: host anonymous
+     tab.fallBack(error.PleShmUnavailable);
+     try t.expectEqual(Hold.anon, tab.hold);
+     const copy = try anonymous(tab.heldBytes());
+-    defer std.posix.munmap(copy);
++    defer self_mod.releaseAnonymous(copy);
+     try tab.copyHeld(copy);
+     try t.expect(rssAnon() >= before + tab.heldBytes() - (16 << 20));
+ }
+diff --git a/zig/src/families/flashnext/cuda_tp2_xchg.zig b/zig/src/families/flashnext/cuda_tp2_xchg.zig
+index 359abc9bb..07a9233a2 100644
+--- a/zig/src/families/flashnext/cuda_tp2_xchg.zig
++++ b/zig/src/families/flashnext/cuda_tp2_xchg.zig
+@@ -84,21 +84,22 @@ fn readImage(gpa: std.mem.Allocator) ![]align(16) u8 {
+         std.log.err("flashnext TP2: {s} is not set and no mailbox fatbin was embedded in this build", .{image_env});
+         return error.NoKernelImage;
+     };
++    const c = @import("sys").c;
+     const zpath = try std.fmt.allocPrintSentinel(gpa, "{s}", .{path}, 0);
+     defer gpa.free(zpath);
+-    const fd = std.c.open(zpath, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
++    const fd = c.open(zpath, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
+     if (fd < 0) {
+         std.log.err("flashnext TP2: {s}={s} does not open", .{ image_env, path });
+         return error.NoKernelImage;
+     }
+-    defer _ = std.c.close(fd);
+-    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
++    defer _ = c.close(fd);
++    const end = c.lseek(fd, 0, c.SEEK.END);
+     if (end <= 0 or end > 1 << 26) return error.NoKernelImage;
+     const bytes = try gpa.alignedAlloc(u8, .@"16", @intCast(end));
+     errdefer gpa.free(bytes);
+     var at: usize = 0;
+     while (at < bytes.len) {
+-        const rc = std.c.pread(fd, bytes.ptr + at, bytes.len - at, @intCast(at));
++        const rc = c.pread(fd, bytes.ptr + at, bytes.len - at, @intCast(at));
+         if (rc <= 0) return error.NoKernelImage;
+         at += @intCast(rc);
+     }
+@@ -107,7 +108,7 @@ fn readImage(gpa: std.mem.Allocator) ![]align(16) u8 {
+ 
+ test "TP2 exchange setup: the link's gather puts each rank's blob in rank order on both sides" {
+     // two ranks over a socket pair, each gathering its own 3 bytes
+-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+     var fds: [2]std.c.fd_t = undefined;
+     if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SkipZigTest;
+     defer for (fds) |fd| {
+diff --git a/zig/src/families/flashnext/xpu_engine.zig b/zig/src/families/flashnext/xpu_engine.zig
+index cc46ab9b2..589a67b89 100644
+--- a/zig/src/families/flashnext/xpu_engine.zig
++++ b/zig/src/families/flashnext/xpu_engine.zig
+@@ -5,8 +5,8 @@ pub const ld = @import("xpu_load.zig");
+ pub const fwd = @import("xpu_forward.zig");
+ 
+ pub fn nowNs() u64 {
+-    var ts: std.c.timespec = undefined;
+-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
++    var ts: @import("sys").c.timespec = undefined;
++    _ = @import("sys").c.clock_gettime(@import("sys").c.CLOCK.MONOTONIC, &ts);
+     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+ }
+ 
+diff --git a/zig/src/platform/sys.zig b/zig/src/platform/sys.zig
+index 7f55fa4ed..11d16ccf1 100644
+--- a/zig/src/platform/sys.zig
++++ b/zig/src/platform/sys.zig
+@@ -24,7 +24,7 @@ pub const posix = if (windows) @import("win_posix.zig") else std.posix;
+ 
+ /// A library by path or by name. A bare name is never looked for in the working directory, on any system.
+ pub const DynLib = if (windows) WinDynLib else if (builtin.os.tag == .macos) MacDynLib else PosixDynLib;
+-/// --confidential's loader policy: once confined, every DynLib load outside Windows asks it first.
++/// --confidential's loader policy: once confined, every DynLib load asks it first.
+ pub const load_policy = @import("load_policy.zig");
+ pub const experimental = @import("experimental.zig");
+ pub const process_resident = @import("process_resident.zig");
+@@ -117,11 +117,18 @@ const WinDynLib = struct {
+     pub const Error = error{ FileNotFound, NameTooLong, InvalidWtf8 };
+ 
+     pub fn open(path: []const u8) Error!WinDynLib {
++        try admit(path);
+         return .{ .module = try @import("windows_library.zig").open(Kernel, path) };
+     }
+     pub fn openRestricted(path: []const u8) Error!WinDynLib {
++        try admit(path);
+         return .{ .module = try @import("windows_library.zig").open(RestrictedKernel, path) };
+     }
++    /// --confidential is refused on Windows before `load_policy.confine()` runs, but every loader asks the
++    /// policy on the other platforms; both Windows loaders answer it too so the two cannot drift apart.
++    fn admit(path: []const u8) Error!void {
++        if (!load_policy.allows(path)) return error.FileNotFound;
++    }
+     const Kernel = struct {
+         pub const Handle = *anyopaque;
+         pub fn fullPath(path: [:0]const u16, out: []u16) usize {
+diff --git a/zig/src/platform/win_c.zig b/zig/src/platform/win_c.zig
+index ceb47b4aa..6d3447d92 100644
+--- a/zig/src/platform/win_c.zig
++++ b/zig/src/platform/win_c.zig
+@@ -43,6 +43,7 @@ pub const timeval = extern struct { sec: time_t, usec: c_long };
+ pub const CLOCK = struct {
+     pub const REALTIME: c_int = 0;
+     pub const MONOTONIC: c_int = 1;
++    pub const PROCESS_CPUTIME_ID: c_int = 2;
+ };
+ 
+ /// Linux's open flags by name; DIRECT asks for unbuffered reads (FILE_FLAG_NO_BUFFERING), the rest map or are moot.
+@@ -104,6 +105,7 @@ extern "kernel32" fn GetModuleFileNameW(module: ?HANDLE, buf: [*]u16, len: u32)
+ extern "kernel32" fn CreateHardLinkW(new: [*:0]const u16, existing: [*:0]const u16, security: ?*anyopaque) callconv(.winapi) BOOL;
+ extern "kernel32" fn CreateSymbolicLinkW(link: [*:0]const u16, target: [*:0]const u16, flags: u32) callconv(.winapi) u8;
+ extern "kernel32" fn CloseHandle(h: HANDLE) callconv(.winapi) BOOL;
++extern "kernel32" fn ReOpenFile(h: HANDLE, access: u32, share: u32, flags: u32) callconv(.winapi) isize;
+ 
+ pub extern "c" fn _errno() *c_int;
+ extern "c" fn _open_osfhandle(h: isize, flags: c_int) c_int;
+@@ -166,10 +168,10 @@ pub fn lastError() E {
+ 
+ // ---- paths ----
+ 
+-const Wide = [32767:0]u16;
++pub const Wide = [32767:0]u16;
+ 
+ /// UTF-8 path as a wide path in `buf`, null with errno if it does not fit; /tmp and /proc/self/exe map as in Cygwin.
+-fn wide(buf: *Wide, path: []const u8) ?[*:0]const u16 {
++pub fn wide(buf: *Wide, path: []const u8) ?[*:0]const u16 {
+     var at: usize = 0;
+     var rest = path;
+     if (std.mem.eql(u8, path, "/proc/self/exe")) {
+@@ -181,7 +183,7 @@ fn wide(buf: *Wide, path: []const u8) ?[*:0]const u16 {
+         buf[n] = 0;
+         return buf[0..n :0].ptr;
+     }
+-    if (std.mem.startsWith(u8, path, "/tmp") and (path.len == 4 or path[4] == '/')) {
++    if (std.mem.startsWith(u8, path, "/tmp") and (path.len == 4 or path[4] == '/' or path[4] == '\\')) {
+         at = GetTempPathW(buf.len - 1, buf); // ends in a separator
+         if (at == 0 or at >= buf.len - 1) {
+             _ = fail(.NAMETOOLONG);
+@@ -234,7 +236,10 @@ fn openDir(path: []const u8) c_int {
+ /// `name` under the directory `fd` (or the working directory, or absolute) in `buf`.
+ fn joinAt(buf: []u8, fd: fd_t, name: [*:0]const u8) ?[:0]const u8 {
+     const leaf = std.mem.span(name);
+-    if (fd == AT.FDCWD or std.fs.path.isAbsolute(leaf)) return std.fmt.bufPrintSentinel(buf, "{s}", .{leaf}, 0) catch null;
++    if (fd == AT.FDCWD or std.fs.path.isAbsolute(leaf)) return std.fmt.bufPrintSentinel(buf, "{s}", .{leaf}, 0) catch {
++        _ = fail(.NAMETOOLONG);
++        return null;
++    };
+     const base = dirPath(fd) orelse {
+         _ = fail(.BADF);
+         return null;
+@@ -278,6 +283,7 @@ fn openFile(path: [*:0]const u8, flags: O) c_int {
+         return fail(lastError());
+     }
+     var crt: c_int = 0x8000; // _O_BINARY
++    crt |= 0x80; // _O_NOINHERIT: a descriptor must not leak into a child process (spawned worker, shell pipe)
+     crt |= switch (flags.ACCMODE) {
+         .RDONLY => 0,
+         .WRONLY => 1,
+@@ -289,7 +295,12 @@ fn openFile(path: [*:0]const u8, flags: O) c_int {
+         _ = CloseHandle(@ptrFromInt(@as(usize, @bitCast(h))));
+         return fail(.MFILE);
+     }
+-    if (fd < append_fds.len) @atomicStore(u8, &append_fds[@intCast(fd)], @intFromBool(flags.APPEND), .release);
++    if (fd < append_fds.len) @atomicStore(u8, &append_fds[@intCast(fd)], @intFromBool(flags.APPEND), .release) else if (flags.APPEND) {
++        // Past the table's range its appends would fall back to the CRT's seek-then-write; refuse the open
++        // instead of silently losing atomic append semantics for a descriptor this process already owns.
++        _ = _close(fd);
++        return fail(.MFILE);
++    }
+     return fd;
+ }
+ 
+@@ -347,6 +358,12 @@ fn osHandle(fd: fd_t) ?HANDLE {
+ /// Positional read by an OVERLAPPED offset; end of file reads 0 as pread does.
+ pub fn pread(fd: fd_t, buf: [*]u8, len: usize, offset: off_t) isize {
+     const h = osHandle(fd) orelse return -1;
++    return preadHandle(h, buf, len, offset);
++}
++
++/// Positional read on an OS handle directly: `std.Io.File.Handle` on Windows is a HANDLE, not a CRT
++/// fd, so a mapped pack's `source.fd` cannot go through `pread`'s `_get_osfhandle`. End of file reads 0.
++pub fn preadHandle(h: HANDLE, buf: [*]u8, len: usize, offset: off_t) isize {
+     var ov: OVERLAPPED = .{ .offset = @truncate(@as(u64, @bitCast(offset))), .offset_high = @truncate(@as(u64, @bitCast(offset)) >> 32) };
+     var got: u32 = 0;
+     if (ReadFile(h, buf, @intCast(@min(len, chunk)), &got, &ov) == 0) {
+@@ -356,6 +373,20 @@ pub fn pread(fd: fd_t, buf: [*]u8, len: usize, offset: off_t) isize {
+     return got;
+ }
+ 
++/// Independent read-only kernel FILE_OBJECT for the same open file, with FILE_FLAG_SEQUENTIAL_SCAN.
++/// On Windows, synchronous handles (such as std.Io.File) serialize concurrent NtReadFile calls on
++/// FILE_OBJECT->Lock; giving each concurrent reader its own handle removes that contention.
++pub fn reopenReadSequential(h: HANDLE) ?HANDLE {
++    // GENERIC_READ, FILE_SHARE_READ|WRITE|DELETE (0x7), FILE_FLAG_SEQUENTIAL_SCAN (0x0800_0000).
++    const r = ReOpenFile(h, 0x8000_0000, 0x7, 0x0800_0000);
++    if (r == invalid_handle) return null;
++    return @ptrFromInt(@as(usize, @bitCast(r)));
++}
++
++pub fn closeHandle(h: HANDLE) void {
++    _ = CloseHandle(h);
++}
++
+ pub fn pwrite(fd: fd_t, buf: [*]const u8, len: usize, offset: off_t) isize {
+     const h = osHandle(fd) orelse return -1;
+     var ov: OVERLAPPED = .{ .offset = @truncate(@as(u64, @bitCast(offset))), .offset_high = @truncate(@as(u64, @bitCast(offset)) >> 32) };
+diff --git a/zig/src/platform/win_clock.zig b/zig/src/platform/win_clock.zig
+index 0c0c67ab4..cda66098a 100644
+--- a/zig/src/platform/win_clock.zig
++++ b/zig/src/platform/win_clock.zig
+@@ -10,6 +10,8 @@ const FILETIME = extern struct { low: u32, high: u32 };
+ extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) BOOL;
+ extern "kernel32" fn QueryPerformanceFrequency(freq: *i64) callconv(.winapi) BOOL;
+ extern "kernel32" fn GetSystemTimePreciseAsFileTime(t: *FILETIME) callconv(.winapi) void;
++extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
++extern "kernel32" fn GetProcessTimes(process: HANDLE, creation: *FILETIME, exit: *FILETIME, kernel: *FILETIME, user: *FILETIME) callconv(.winapi) BOOL;
+ extern "kernel32" fn CreateWaitableTimerExW(security: ?*anyopaque, name: ?[*:0]const u16, flags: u32, access: u32) callconv(.winapi) ?HANDLE;
+ extern "kernel32" fn SetWaitableTimer(h: HANDLE, due: *const i64, period: i32, routine: ?*anyopaque, arg: ?*anyopaque, resume_: BOOL) callconv(.winapi) BOOL;
+ extern "kernel32" fn WaitForSingleObject(h: HANDLE, ms: u32) callconv(.winapi) u32;
+@@ -56,6 +58,16 @@ pub fn nanosleep(req: *const c.timespec, rem: ?*c.timespec) c_int {
+ }
+ 
+ pub fn clock_gettime(clock: c_int, out: *c.timespec) c_int {
++    if (clock == c.CLOCK.PROCESS_CPUTIME_ID) {
++        var creation: FILETIME = undefined;
++        var exit_t: FILETIME = undefined;
++        var kernel: FILETIME = undefined;
++        var user: FILETIME = undefined;
++        if (GetProcessTimes(GetCurrentProcess(), &creation, &exit_t, &kernel, &user) == 0) return c.fail(c.lastError());
++        const ticks: u64 = (@as(u64, kernel.high) << 32 | kernel.low) + (@as(u64, user.high) << 32 | user.low);
++        out.* = .{ .sec = @intCast(ticks / 10_000_000), .nsec = @intCast(@mod(ticks, 10_000_000) * 100) };
++        return 0;
++    }
+     if (clock == c.CLOCK.MONOTONIC) {
+         var count: i64 = 0;
+         var freq: i64 = 0;
+diff --git a/zig/src/platform/win_lock.zig b/zig/src/platform/win_lock.zig
+index aa7742626..3b9016ba2 100644
+--- a/zig/src/platform/win_lock.zig
++++ b/zig/src/platform/win_lock.zig
+@@ -13,16 +13,33 @@ pub const LOCK = struct {
+ const HANDLE = *anyopaque;
+ const invalid: isize = -1;
+ const OVERLAPPED = extern struct { internal: usize = 0, internal_high: usize = 0, offset: u32 = 0, offset_high: u32 = 0, event: ?HANDLE = null };
++/// BY_HANDLE_FILE_INFORMATION, the fields `dirIdentity` keys the temp lock on.
++const ByHandleFileInformation = extern struct {
++    file_attributes: u32,
++    creation: [2]u32, // FILETIME: two DWORDs
++    last_access: [2]u32,
++    last_write: [2]u32,
++    volume_serial: u32,
++    file_size_high: u32,
++    file_size_low: u32,
++    links: u32,
++    index_high: u32,
++    index_low: u32,
++};
+ extern "kernel32" fn LockFileEx(h: HANDLE, flags: u32, reserved: u32, low: u32, high: u32, ov: *OVERLAPPED) callconv(.winapi) c_int;
+ extern "kernel32" fn UnlockFileEx(h: HANDLE, reserved: u32, low: u32, high: u32, ov: *OVERLAPPED) callconv(.winapi) c_int;
+ extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: u32, share: u32, security: ?*anyopaque, disposition: u32, flags: u32, template: ?HANDLE) callconv(.winapi) isize;
+ extern "kernel32" fn CloseHandle(h: HANDLE) callconv(.winapi) c_int;
++extern "kernel32" fn GetTempPathW(len: u32, buf: [*]u16) callconv(.winapi) u32;
++extern "kernel32" fn GetFileInformationByHandle(h: HANDLE, info: *ByHandleFileInformation) callconv(.winapi) c_int;
+ extern "kernel32" fn GetLastError() callconv(.winapi) u32;
++extern "kernel32" fn AcquireSRWLockExclusive(lock: *?*anyopaque) callconv(.winapi) void;
++extern "kernel32" fn ReleaseSRWLockExclusive(lock: *?*anyopaque) callconv(.winapi) void;
+ extern "c" fn _get_osfhandle(fd: c_int) isize;
+ 
+ /// Each directory descriptor's lock file handle (by its slot), closed with the descriptor.
+ var dir_locks: [256]isize = @splat(invalid);
+-var locks_mutex: std.atomic.Mutex = .unlocked;
++var locks_mutex: ?*anyopaque = null; // SRWLOCK (zero-initialized, kernel wait instead of spinning over CreateFileW)
+ 
+ /// flock's whole-file lock: shared or exclusive, blocking unless NB; a lock held against it is AGAIN.
+ pub fn flock(fd: c.fd_t, op: c_int) c_int {
+@@ -38,34 +55,99 @@ pub fn flock(fd: c.fd_t, op: c_int) c_int {
+ 
+ /// The lock file handle of directory slot `slot`, opened on first use.
+ fn dirLock(slot: c.fd_t, dir: []const u8) ?isize {
+-    while (!locks_mutex.tryLock()) std.atomic.spinLoopHint();
+-    defer locks_mutex.unlock();
++    AcquireSRWLockExclusive(&locks_mutex);
++    defer ReleaseSRWLockExclusive(&locks_mutex);
+     const held = &dir_locks[@intCast(slot)];
+     if (held.* != invalid) return held.*;
+-    var path: [1100]u8 = undefined;
+-    var wide: [1100:0]u16 = undefined;
++    var win_err: u32 = 0;
++    if (lockInDir(dir, &win_err)) |h| {
++        held.* = h;
++        return h;
++    }
++    // Only fall back to %TEMP% when the directory itself rejects file creation (read-only ACL or volume).
++    // Other errors (e.g. missing path, bad name) must surface rather than silently locking a temp file.
++    if (win_err == 5 or win_err == 19 or win_err == 82) { // ACCESS_DENIED, WRITE_PROTECT, CANNOT_MAKE
++        if (lockInTemp(dir)) |h| {
++            held.* = h;
++            return h;
++        }
++    }
++    return null;
++}
++
++/// The directory's own identity (volume serial + file index), so every spelling of one folder — a relative
++/// path, a different case, a junction — names one temp lock. The path bytes are the fallback when it cannot
++/// be queried. Uses `win_c.wide` so `/tmp/...` paths map consistently with `openDir`.
++fn dirKey(dir: []const u8) u64 {
++    var wide_buf: c.Wide = undefined;
++    const w = c.wide(&wide_buf, dir) orelse return std.hash.Wyhash.hash(0, dir);
++    // FILE_READ_ATTRIBUTES, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (a directory handle).
++    const h = CreateFileW(w, 0x80, 0x7, null, 3, 0x0200_0000, null);
++    if (h == invalid) return std.hash.Wyhash.hash(0, dir);
++    defer _ = CloseHandle(@ptrFromInt(@as(usize, @bitCast(h))));
++    var info: ByHandleFileInformation = undefined;
++    if (GetFileInformationByHandle(@ptrFromInt(@as(usize, @bitCast(h))), &info) == 0)
++        return std.hash.Wyhash.hash(0, dir);
++    const key = std.mem.toBytes([3]u32{ info.volume_serial, info.index_high, info.index_low });
++    return std.hash.Wyhash.hash(0, &key);
++}
++
++/// `<dir>\.tensorfold-lock`, created if needed (OPEN_ALWAYS), hidden.
++fn lockInDir(dir: []const u8, win_err: *u32) ?isize {
++    var path: [4096]u8 = undefined;
+     const p = std.fmt.bufPrint(&path, "{s}\\.tensorfold-lock", .{dir}) catch {
+         _ = c.fail(.NAMETOOLONG);
+         return null;
+     };
+-    const n = std.unicode.wtf8ToWtf16Le(&wide, p) catch {
++    return createLock(p, win_err);
++}
++
++/// `%TEMP%\.tensorfold-lock-<hash of dir>`, the fallback for a directory that cannot hold the lock file.
++fn lockInTemp(dir: []const u8) ?isize {
++    var tmp: [512]u16 = undefined;
++    const n = GetTempPathW(tmp.len, &tmp);
++    if (n == 0 or n >= tmp.len) {
++        _ = c.fail(.NOENT);
++        return null;
++    }
++    const hash = dirKey(dir);
++    var name: [48]u8 = undefined;
++    const leaf = std.fmt.bufPrint(&name, ".tensorfold-lock-{x:0>16}", .{hash}) catch {
++        _ = c.fail(.NAMETOOLONG);
++        return null;
++    };
++    var full: [512 + 48:0]u16 = undefined;
++    @memcpy(full[0..n], tmp[0..n]); // GetTempPathW ends in a separator
++    const k = std.unicode.wtf8ToWtf16Le(full[n..][0..name.len], leaf) catch {
+         _ = c.fail(.INVAL);
+         return null;
+     };
+-    wide[n] = 0;
+-    const h = CreateFileW(wide[0..n :0].ptr, 0x8000_0000 | 0x4000_0000, 0x7, null, 4, 0x82, null); // OPEN_ALWAYS, hidden
++    full[n + k] = 0;
++    const h = CreateFileW(full[0 .. n + k :0].ptr, 0x8000_0000 | 0x4000_0000, 0x7, null, 4, 0x02, null); // OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN
++    if (h == invalid) {
++        _ = c.fail(c.lastError());
++        return null;
++    }
++    return h;
++}
++
++/// `path` opened (or created) read-write and hidden for LockFileEx.
++fn createLock(path: []const u8, win_err: *u32) ?isize {
++    var wide_buf: c.Wide = undefined;
++    const w = c.wide(&wide_buf, path) orelse return null;
++    const h = CreateFileW(w, 0x8000_0000 | 0x4000_0000, 0x7, null, 4, 0x02, null); // OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN
+     if (h == invalid) {
++        win_err.* = GetLastError();
+         _ = c.fail(c.lastError());
+         return null;
+     }
+-    held.* = h;
+     return h;
+ }
+ 
+ /// Directory slot `slot` closed: its lock file handle goes, and the locks with it.
+ pub fn release(slot: c.fd_t) void {
+-    while (!locks_mutex.tryLock()) std.atomic.spinLoopHint();
+-    defer locks_mutex.unlock();
++    AcquireSRWLockExclusive(&locks_mutex);
++    defer ReleaseSRWLockExclusive(&locks_mutex);
+     const held = &dir_locks[@intCast(slot)];
+     if (held.* != invalid) _ = CloseHandle(@ptrFromInt(@as(usize, @bitCast(held.*))));
+     held.* = invalid;
